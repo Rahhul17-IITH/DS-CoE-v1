@@ -61,5 +61,6 @@
   "inner_iter": 1,
   "outer_residual": false,
   "inner_residual": true,
-  "use_igate": true
+  "use_igate": true,
+  "use_memory_routing": false
 }

@@ -411,26 +411,45 @@ class MoEGate(nn.Module):
             torch.empty((self.n_routed_experts, self.gating_dim))
         )
         self.reset_parameters()
+        # ONLY initialize the memory parameters if the config flag is True
+        self.use_memory_routing = getattr(config, "use_memory_routing", False)
+        if self.use_memory_routing:
+            self.memory_proj = nn.Linear(self.gating_dim * 2, self.gating_dim, bias=False)
 
     def reset_parameters(self) -> None:
         import torch.nn.init as init
 
         init.kaiming_uniform_(self.weight, a=math.sqrt(5))
 
-    def forward(self, hidden_states):
-        bsz, seq_len, h = hidden_states.shape
-        ### compute gating score
-        hidden_states = hidden_states.view(-1, h)
+    def compute_routing(self, hidden_states, router_memory):
+        b, s, h = hidden_states.shape
+        # ONLY blend memory if the flag is True AND memory exists
+        if self.use_memory_routing and router_memory is not None:
+            blended = torch.cat([hidden_states, router_memory], dim=-1)
+            gate_input = self.memory_proj(blended)
+        else:
+            # Baseline CoE behaves exactly as before
+            gate_input = hidden_states
+            
+        gate_input = gate_input.view(-1, h)
         logits = F.linear(
-            hidden_states.type(torch.float32), self.weight.type(torch.float32), None
+            gate_input.type(torch.float32), self.weight.type(torch.float32), None
         )
+        
         if self.scoring_func == "softmax":
             scores = logits.softmax(dim=-1, dtype=torch.float32)
         else:
             raise NotImplementedError(
                 f"insupportable scoring function for MoE gating: {self.scoring_func}"
             )
+        return scores
 
+    def forward(self, hidden_states, router_memory=None):
+        bsz, seq_len, h = hidden_states.shape
+        
+        # Calculate gating scores with memory context directly from the 3D tensor
+        scores = self.compute_routing(hidden_states, router_memory)
+        
         ### select top-k experts
         if self.topk_method == "greedy":
             topk_weight, topk_idx = torch.topk(
@@ -494,7 +513,7 @@ class MoEGate(nn.Module):
                 aux_loss = (Pi * fi).sum() * self.alpha
         else:
             aux_loss = None
-        return topk_idx, topk_weight, aux_loss
+        return topk_idx, topk_weight, aux_loss, scores
 
 
 class AddAuxiliaryLoss(torch.autograd.Function):
@@ -571,13 +590,14 @@ class CoeMoE(nn.Module):
                 config=config, intermediate_size=intermediate_size
             )
 
-    def forward(self, hidden_states, _iter: int):
+    
+    def forward(self, hidden_states, _iter: int, router_memory: Optional[torch.Tensor] = None):
         identity = hidden_states
         orig_shape = hidden_states.shape
         if self.use_igate:
-            topk_idx, topk_weight, aux_loss = self.gate[_iter](hidden_states)
+            topk_idx, topk_weight, aux_loss, routing_probs = self.gate[_iter](hidden_states, router_memory)
         else:
-            topk_idx, topk_weight, aux_loss = self.gate(hidden_states)    
+            topk_idx, topk_weight, aux_loss, routing_probs = self.gate(hidden_states, router_memory)
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
         flat_topk_idx = topk_idx.view(-1)
         if self.training:
@@ -596,9 +616,9 @@ class CoeMoE(nn.Module):
         if self.config.n_shared_experts is not None:
             y = y + self.shared_experts(identity)
         if getattr(self.config, "save_routing_logits", False):
-            return y, topk_idx, topk_weight
+            return y, topk_idx, topk_weight, routing_probs
         else:
-            return y, None, None
+            return y, None, None, routing_probs
 
     @torch.no_grad()
     def moe_infer(self, x, topk_ids, topk_weight):
@@ -1284,19 +1304,39 @@ class CoeDecoderLayer(nn.Module):
         )
         hidden_states = residual + hidden_states
 
-        def custom_forward(hidden_states, _iter):
+        def custom_forward(hidden_states, _iter, router_memory):
             if self.inner_residual:
                 inner_residual = hidden_states
-            hidden_states, topk_idx, topk_weight = self.mlp(hidden_states, _iter)
+                
+            if isinstance(self.mlp, CoeMoE):
+                hidden_states, topk_idx, topk_weight, routing_probs = self.mlp(hidden_states, _iter, router_memory)
+            else:
+                hidden_states = self.mlp(hidden_states)
+                topk_idx, topk_weight, routing_probs = None, None, None
+                
             if self.inner_residual:
                 hidden_states = inner_residual + hidden_states
-            return hidden_states, topk_idx, topk_weight
+            return hidden_states, topk_idx, topk_weight, routing_probs
 
         # Fully Connected
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
+        
+        # Initialize memory tracking
+        router_memory = torch.zeros_like(hidden_states)
+        layer_routing_probs = []
+        
         for _iter in range(self.inner_iter):
-            hidden_states, topk_idx, topk_weight = custom_forward(hidden_states, _iter)
+            # Pass router_memory down. If use_memory_routing=False, it gets ignored.
+            hidden_states, topk_idx, topk_weight, routing_probs = custom_forward(hidden_states, _iter, router_memory)
+            
+            if routing_probs is not None:
+                layer_routing_probs.append(routing_probs)
+                
+            # ONLY update the memory state if we are actually using DS-CoE
+            if getattr(self.config, "use_memory_routing", False):
+                router_memory = hidden_states.detach()
+            
             if getattr(self.config, "save_routing_logits", False):
                 # save about layer_idx/_iter/topk_idx/topk_weight
                 import os
@@ -1305,6 +1345,7 @@ class CoeDecoderLayer(nn.Module):
                     torch.save(topk_idx, f)
                 with open(f"outputs/routing_logits/layer_{self.layer_idx}/iter_{_iter}_topk_weight.pt", "wb") as f:
                     torch.save(topk_weight, f)
+                    
         if self.outer_residual:
             hidden_states = residual + hidden_states
 
@@ -1315,6 +1356,9 @@ class CoeDecoderLayer(nn.Module):
 
         if use_cache:
             outputs += (present_key_value,)
+
+        # SAFELY append tracking data directly to the return tuple
+        outputs += (tuple(layer_routing_probs),)
 
         return outputs
 
@@ -1565,6 +1609,7 @@ class CoeModel(CoePreTrainedModel):
         # decoder layers
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
+        all_routing_probs = ()
         next_decoder_cache = None
 
         for decoder_layer in self.layers:
@@ -1598,6 +1643,8 @@ class CoeModel(CoePreTrainedModel):
 
             if output_attentions:
                 all_self_attns += (layer_outputs[1],)
+                
+            all_routing_probs += (layer_outputs[-1],)
 
         hidden_states = self.norm(hidden_states)
 
@@ -1615,15 +1662,18 @@ class CoeModel(CoePreTrainedModel):
         if not return_dict:
             return tuple(
                 v
-                for v in [hidden_states, next_cache, all_hidden_states, all_self_attns]
+                for v in [hidden_states, next_cache, all_hidden_states, all_self_attns, all_routing_probs]
                 if v is not None
             )
-        return BaseModelOutputWithPast(
+            
+        result = BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             past_key_values=next_cache,
             hidden_states=all_hidden_states,
             attentions=all_self_attns,
         )
+        result.routing_probs = all_routing_probs 
+        return result
 
 
 class CoeForCausalLM(CoePreTrainedModel):
@@ -1741,18 +1791,26 @@ class CoeForCausalLM(CoePreTrainedModel):
             # Enable model parallelism
             shift_labels = shift_labels.to(shift_logits.device)
             loss = loss_fct(shift_logits, shift_labels)
-
+        
+        # Extrapolate routing probs depending on the return type
+        layer_routing_probs = getattr(outputs, "routing_probs", outputs[-1] if not return_dict else None)
+        
         if not return_dict:
-            output = (logits,) + outputs[1:]
+            # Splice it into the final CausalLM output tuple
+            output = (logits,) + outputs[1:-1] + (layer_routing_probs,)
             return (loss,) + output if loss is not None else output
 
-        return CausalLMOutputWithPast(
+        result = CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )
+        
+        # Attach probabilities dynamically to the dataclass output for the trainer
+        result.routing_probs = layer_routing_probs 
+        return result
 
     def prepare_inputs_for_generation(
         self,

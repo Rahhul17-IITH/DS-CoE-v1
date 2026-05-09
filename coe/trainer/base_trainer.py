@@ -120,19 +120,41 @@ class BaseTrainer(FSDPSFTTrainer):
     def _get_model(self, local_model_path, config, trust_remote_code):
         for key, value in self.config.model.override_config.items():
             setattr(config, key, value)
-        if self.config.model.from_config:
-            model: PreTrainedModel = AutoModelForCausalLM.from_config(config, 
-                                                                            torch_dtype=torch.float32,
-                                                                            attn_implementation=config._attn_implementation,
-                                                                            trust_remote_code=trust_remote_code)
-        else:
-            model: PreTrainedModel = AutoModelForCausalLM.from_pretrained(local_model_path, 
-                                                                            torch_dtype=torch.float32,
-                                                                            attn_implementation=config._attn_implementation,
-                                                                            trust_remote_code=trust_remote_code)
             
+        # [SPEED OPTIMIZATION 1] Enforce BFloat16 for faster math without requiring Flash Attention
+        target_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+        # We allow the model to use its default, stable attention mechanism
+        if self.config.model.from_config:
+            model: PreTrainedModel = AutoModelForCausalLM.from_config(
+                config, 
+                torch_dtype=target_dtype,
+                trust_remote_code=trust_remote_code
+            )
+        else:
+            model: PreTrainedModel = AutoModelForCausalLM.from_pretrained(
+                local_model_path, 
+                torch_dtype=target_dtype,
+                trust_remote_code=trust_remote_code
+            )
+            
+        # [SPEED OPTIMIZATION 2] Selective Gradient Checkpointing
+        if getattr(self.config.model, 'enable_gradient_checkpointing', True):
+            def custom_checkpoint_policy(module):
+                # Only checkpoint the standard dense attention blocks to save memory, 
+                # leaving the MoE/CoE routing layers un-checkpointed for maximum speed.
+                if "CoeAttention" in module.__class__.__name__:
+                    return True
+                return False
+            
+            model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={
+                    "use_reentrant": False, 
+                    "check_fn": custom_checkpoint_policy
+                }
+            )
+
         print("MODEL TOTAL PARAMS:", sum(p.numel() for p in model.parameters()))
-        print(model)
         return model
     
     def fit(self):
@@ -280,42 +302,57 @@ class BaseTrainer(FSDPSFTTrainer):
         self.fsdp_model.train()
 
         log_gpu_memory_usage('Before optimizer zero_grad', logger=logger)
-
         self.optimizer.zero_grad()
-
         log_gpu_memory_usage('After optimizer zero_grad', logger=logger)
 
         micro_batches = batch.split(self.config.data.micro_batch_size_per_gpu)
         n_micro_batches = len(micro_batches)
+        
         step_loss = 0
+        step_consistency_loss = 0  # <-- NEW: Track consistency loss
+        
         for micro_batch in micro_batches:
             with _timer('micro_batch_forward_backward', timing_raw):
                 with _timer('micro_batch_forward', timing_raw):
                     loss = self._compute_loss_and_backward(batch=micro_batch, do_backward=False) / n_micro_batches
                 with _timer('micro_batch_loss_backward', timing_raw):
                     loss.backward()
+                    
                 step_loss += loss.item()
+                # <-- NEW: Accumulate the consistency loss stored during the forward pass
+                step_consistency_loss += getattr(self, '_last_consistency_loss', 0.0) / n_micro_batches
+                
                 grad_norm = self.fsdp_model.clip_grad_norm_(max_norm=self.config.optim.clip_grad)
 
-
         log_gpu_memory_usage('Before optimizer step', logger=logger)
-
         with _timer('micro_batch_optimizer_step', timing_raw):
             self.optimizer.step()
-
         log_gpu_memory_usage('After optimizer step', logger=logger)
 
         with _timer('micro_batch_lr_scheduler_step', timing_raw):
             self.lr_scheduler.step()
 
-        # reduce loss across dp ranks
         lr = self.lr_scheduler.get_last_lr()[0]
-
         log_gpu_memory_usage('After offload weights', logger=logger)
 
+        # reduce loss across dp ranks
         step_loss = torch.tensor(step_loss).cuda()
+        step_consistency_loss = torch.tensor(step_consistency_loss).cuda() # <-- NEW: Sync consistency loss
+        
         torch.distributed.all_reduce(step_loss, op=torch.distributed.ReduceOp.AVG)
-        return {'train/loss': step_loss.detach().item(), 'train/lr(1e-3)': lr * 1e3, 'train/grad_norm': grad_norm}
+        torch.distributed.all_reduce(step_consistency_loss, op=torch.distributed.ReduceOp.AVG) # <-- NEW
+        
+        metric = {
+            'train/loss': step_loss.detach().item(), 
+            'train/lr(1e-3)': lr * 1e3, 
+            'train/grad_norm': grad_norm
+        }
+        
+        # <-- NEW: Add to metrics if it's active (so it logs to wandb)
+        if step_consistency_loss > 0:
+            metric['train/consistency_loss'] = step_consistency_loss.detach().item()
+            
+        return metric
 
     def _run_validation(self, global_step, rank, tracking):
         """Helper method to run validation"""
@@ -337,3 +374,43 @@ class BaseTrainer(FSDPSFTTrainer):
             avg_val_loss = torch.mean(torch.stack(val_losses))
             metric = {'val/loss': avg_val_loss.detach().item()}
             tracking.log(data=metric, step=global_step)
+
+    def _compute_loss_and_backward(self, batch, do_backward=False):
+        input_kwargs = {
+            "input_ids": batch.get("input_ids"),
+            "attention_mask": batch.get("attention_mask", None),
+            "position_ids": batch.get("position_ids", None),
+        }
+        input_kwargs["labels"] = batch.get("labels", batch.get("input_ids"))
+
+        outputs = self.fsdp_model(**input_kwargs)
+        
+        # Safely extract main_loss depending on dict or tuple return
+        main_loss = outputs.loss if hasattr(outputs, "loss") else outputs[0]
+
+        # --- CRITICAL FIX: Safe Tuple Extraction ---
+        if isinstance(outputs, tuple):
+            # If it's a tuple, we appended routing_probs to the very end in CoeForCausalLM
+            routing_probs = outputs[-1]
+        else:
+            routing_probs = getattr(outputs, "routing_probs", None)
+
+        consistency_loss = torch.tensor(0.0, device=main_loss.device)
+        lambda_consistency = 0.01
+
+        # Check if routing_probs contains actual data (ignores empty tuples from baseline runs)
+        if routing_probs is not None and len(routing_probs) > 0 and len(routing_probs[0]) > 0:
+            for layer_probs in routing_probs:
+                num_steps = len(layer_probs)
+                for t in range(1, num_steps):
+                    prob_t = layer_probs[t]
+                    prob_t_minus_1 = layer_probs[t-1]
+                    consistency_loss += torch.nn.functional.mse_loss(prob_t, prob_t_minus_1)
+
+        self._last_consistency_loss = consistency_loss.item()
+        total_loss = main_loss + (lambda_consistency * consistency_loss)
+
+        if do_backward:
+            total_loss.backward()
+
+        return total_loss

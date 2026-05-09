@@ -10,6 +10,9 @@ data:
   truncation: error
   balance_dp_token: False
   chat_template: null
+  dataloader_num_workers: 2
+  dataloader_pin_memory: True
+  dataloader_prefetch_factor: 2
 model:
   partial_pretrain: ~/models/gemma-1.1-7b-it
   fsdp_config:

@@ -149,6 +149,7 @@ class CoeConfig(PretrainedConfig):
         attention_bias=False,
         attention_dropout=0.0,
         save_routing_logits=False,
+        use_memory_routing=False,
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -192,6 +193,7 @@ class CoeConfig(PretrainedConfig):
         self.attention_bias = attention_bias
         self.attention_dropout = attention_dropout
         self.save_routing_logits = save_routing_logits
+        self.use_memory_routing = use_memory_routing
         super().__init__(
             pad_token_id=pad_token_id,
             bos_token_id=bos_token_id,
